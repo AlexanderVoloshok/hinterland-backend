@@ -10,7 +10,7 @@ def prepare_cities_structure(table: pd.DataFrame):
     countries = table['country_name_ru'].unique()
     d = []
     for country in countries:
-        cities = table.query("country_name_ru == '%s'" %country).drop_duplicates().reset_index()
+        cities = table.query("country_name_ru == '%s'" %country)
         d.append({
             "country_name_ru": country,
             "country_code": cities.loc[0, 'country_code'],
@@ -24,8 +24,8 @@ def get_cities_list():
     table = read_sql("""
         SELECT country_name_ru, city, country_code, airport_name_ru, ST_X(geometry) as x, ST_Y(geometry) as y, data_collection_complete FROM wikipedia.cities_available_v2
         ORDER BY airport_name_ru
-    """)
-    CONFIG.ALLOWED_CITIES = tuple(set(table['city'].values))
+    """).drop_duplicates().reset_index()
+    CONFIG.ALLOWED_CITIES = tuple(table['city'].values)
     return prepare_cities_structure(table)
 
 
