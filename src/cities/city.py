@@ -10,7 +10,7 @@ def prepare_cities_structure(table: pd.DataFrame):
     countries = table['country_name_ru'].unique()
     d = []
     for country in countries:
-        cities = table.query("country_name_ru == '%s'" %country)
+        cities = table.query("country_name_ru == '%s'" %country).reset_index()
         d.append({
             "country_name_ru": country,
             "country_code": cities.loc[0, 'country_code'],
