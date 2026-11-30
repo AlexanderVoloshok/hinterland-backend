@@ -15,6 +15,8 @@ def update_links(data: ty.Union[dict, pd.DataFrame]):
         for iata,links in data.items():
              for link_item in links:
                  link_item['iata'] = iata
+                 if 'year' in link_item.keys(): link_item.pop('year')
+                 if 'month' in link_item.keys(): link_item.pop('month')
                  elements.append(link_item)
         
     dicts = []

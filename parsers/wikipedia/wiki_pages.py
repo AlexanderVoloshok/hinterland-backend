@@ -4,6 +4,7 @@ from selenium.webdriver.support.ui import WebDriverWait
 import pandas as pd
 from src.config import ENGINE
 from datetime import datetime
+from urllib.parse import parse_qs, unquote, urlencode, urlsplit, urlunsplit
 from dateutil import parser
 from selenium.webdriver.common.by import By
 from selenium.webdriver.chrome.webdriver import WebDriver
@@ -248,7 +249,7 @@ class WikiAirport():
 
     def _get_links_from_single_page(self):
         date_links = []
-        links = self.driver.find_elements(By.XPATH, '//a[@class="mw-changeslist-date"]')
+        links = self.driver.find_elements(By.CSS_SELECTOR, 'a.mw-changeslist-date')
         for el in links:
             date = parser.parse(el.text)
             date_links.append({
@@ -258,6 +259,31 @@ class WikiAirport():
                 'month': date.month,
             })
         return date_links
+
+
+    def find_year_revisions(self, article_link: str, year: int) -> list:
+        """Подбирает версии около конца мая, сентября и года."""
+        url = urlsplit(article_link)
+        title = parse_qs(url.query).get('title', [''])[0]
+        if not title and url.path.startswith('/wiki/'):
+            title = unquote(url.path[len('/wiki/'):])
+        if url.hostname != 'en.wikipedia.org' or not title:
+            print(f'Не удалось определить статью Wikipedia: {article_link}')
+
+        revisions = {}
+        for offset in (f'{year}0601000000', f'{year}1001000000', f'{year + 1}0101000000'):
+            query = urlencode({
+                'title': title, 'action': 'history', 'offset': offset, 'limit': 3,
+            })
+            history = urlunsplit(('https', url.netloc, '/w/index.php', query, ''))
+            self.driver.get(history)
+            WebDriverWait(self.driver, 30).until(
+                lambda driver: driver.execute_script('return document.readyState') == 'complete'
+            )
+            for item in self._get_links_from_single_page():
+                if item['year'] == year and item['link']:
+                    revisions.setdefault(item['link'], item)
+        return list(revisions.values())
 
 
     def _get_historic_dates(self):

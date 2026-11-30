@@ -2,20 +2,24 @@ import os
 import re
 import tempfile
 import typing as ty
+from datetime import date
 from html import unescape
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import pandas as pd
 from sqlalchemy import bindparam, text
-from parsers.wikipedia.wiki_pages import WikiAirportPage
+from parsers.wikipedia.wiki_pages import WikiAirport, WikiAirportPage
 from parsers.wikipedia.wiki_utils import _WikiHTML, _WikiNode, remove_link
+from parsers.restore_data.links import update_links
 from src.config import CONFIG
-from src.sql_utils import read_sql, execute_sql_and_commit, read_sql
+from src.sql_utils import read_sql
 from parsers.utils import get_driver
 
 driver = None
 COLUMNS = ['airline', 'destination', 'remark', 'date', 'origin']
+BLACK_LIST = frozenset()  # Коды аэропортов, исключённых из поиска новых ссылок.
+REPORT_KEYS = ('restored', 'delete_candidates', 'needs_review', 'errors', 'rejected')
 
 
 def _codes(airports):
@@ -132,25 +136,6 @@ def _as_data(links):
     return data
 
 
-def update_links(data):
-    """Explicitly register links without replacing/deleting existing entries.
-
-    This is not called by restoration. Existing registry rows are preserved.
-    """
-    query = text("""
-        INSERT INTO wikipedia.links (iata, date, link)
-        SELECT :iata, CAST(:date AS date), :link
-        WHERE NOT EXISTS (
-            SELECT 1 FROM wikipedia.links
-            WHERE iata = :iata AND date::date = CAST(:date AS date) AND link = :link
-        )
-    """)
-
-    for iata, items in data.items():
-        for item in items:
-            execute_sql_and_commit(query, {'iata': iata, 'date': pd.Timestamp(item['date']).date(), 'link': item['link']})
-
-
 def _empty_result_status(browser, link):
     """A parsing failure or an error page is not evidence for deletion."""
     source = browser.page_source or ''
@@ -219,28 +204,30 @@ def _save_restored(iata, restored):
 
     return str(path)
 
-
-def parse_selected_links(data, manual_accept=False, register_links=False):
+#TODO: проверить парсер - обработать замечание. может быть колонка с авиакомпаниями, но не быть направлений
+def parse_selected_links(data, manual_accept=False, register_links=False, unregistered=False):
     """Parse supplied snapshots, save accepted results and report empty pages.
 
     Returns restored/delete_candidates/needs_review/errors/rejected lists.
     Candidates are printed only; no DELETE is executed.
+    For unregistered snapshots, try alternatives until one is accepted per year.
     """
     global driver
-    report = {key: [] for key in (
-        'restored', 'delete_candidates', 'needs_review', 'errors', 'rejected')}
+    report = {key: [] for key in REPORT_KEYS}
+    if unregistered:
+        report['no_routes'] = []
     owns_driver = False
     seen = set()
+    accepted_years = set()
     try:
-        if register_links:
-            update_links(data)
         for iata, items in data.items():
             for item in items:
                 entry = {'iata': iata, 'date': item['date'], 'link': item['link']}
                 try:
                     entry['date'] = pd.Timestamp(entry['date']).date()
                     key = (iata, entry['date'], entry['link'])
-                    if key in seen:
+                    year_key = (iata, entry['date'].year)
+                    if key in seen or (unregistered and year_key in accepted_years):
                         continue
 
                     seen.add(key)
@@ -253,9 +240,16 @@ def parse_selected_links(data, manual_accept=False, register_links=False):
                     
                     if frame.empty:
                         status, reason = _empty_result_status(driver, entry['link'])
+                        if unregistered and status == 'delete_candidates':
+                            status = 'no_routes'
                         entry['reason'] = reason
                         report[status].append(entry)
-                        label = ('КАНДИДАТ НА УДАЛЕНИЕ' if status == 'delete_candidates' else 'ПРОВЕРИТЬ ПАРСЕР' if status == 'needs_review' else 'ОШИБКА')
+                        label = {
+                            'delete_candidates': 'КАНДИДАТ НА УДАЛЕНИЕ',
+                            'no_routes': 'НЕТ МАРШРУТОВ',
+                            'needs_review': 'ПРОВЕРИТЬ ПАРСЕР',
+                            'errors': 'ОШИБКА',
+                        }[status]
                         print(f"{label}: {iata} | {entry['date']} | {entry['link']} | {reason}")
                         continue
 
@@ -267,10 +261,13 @@ def parse_selected_links(data, manual_accept=False, register_links=False):
                         if input(f"Сохранить {iata} за {entry['date']}? [y/N] ").strip().lower() != 'y':
                             report['rejected'].append(entry)
                             continue
+                    if register_links:
+                        update_links({iata: items}) 
 
                     entry['file'] = _save_restored(iata, frame)
                     entry['rows'] = len(frame)
                     report['restored'].append(entry)
+                    accepted_years.add(year_key)
                     print(f"ВОССТАНОВЛЕНО: {iata} | {entry['date']} | {len(frame)} строк")
                 
                 except Exception as exc:
@@ -313,3 +310,129 @@ def restore_missing_data(airports, match_only=False, manual_accept=True, source=
     
     return parse_selected_links(data, manual_accept=manual_accept)
 
+
+
+def _query_unregistered_years(airports, black_list):
+    codes = _codes(airports)
+    if airports is not None and not codes:
+        return pd.DataFrame(columns=['iata', 'year', 'article_link'])
+
+    params = {'last_year': date.today().year}
+    conditions = ['d.origin IS NOT NULL']
+    if codes:
+        conditions.append('d.origin IN :airports')
+        params['airports'] = codes
+    excluded = _codes([*BLACK_LIST, *_codes(black_list)])
+    if excluded:
+        conditions.append('d.origin NOT IN :excluded')
+        params['excluded'] = excluded
+
+    query = text("""
+        WITH flight_years AS (
+            SELECT DISTINCT d.origin AS iata, extract(year FROM d.date)::integer AS year
+            FROM wikipedia.airlines_and_destinations d
+            WHERE d.date IS NOT NULL AND """ + ' AND '.join(conditions) + """
+        ),
+        origins AS (
+            SELECT DISTINCT iata FROM flight_years
+        ),
+        registered_years AS (
+            SELECT DISTINCT l.iata, extract(year FROM l.date)::integer AS year
+            FROM wikipedia.links l
+            JOIN origins o ON o.iata = l.iata
+            WHERE l.date IS NOT NULL
+        ),
+        missing AS (
+            SELECT o.iata, y.year
+            FROM origins o
+            CROSS JOIN generate_series(2010, :last_year) AS y(year)
+            WHERE NOT EXISTS (
+                SELECT 1 FROM flight_years f WHERE f.iata = o.iata AND f.year = y.year
+            )
+            AND NOT EXISTS (
+                SELECT 1 FROM registered_years r WHERE r.iata = o.iata AND r.year = y.year
+            )
+        ),
+        articles AS (
+            SELECT m.iata,
+                coalesce(
+                    (SELECT btrim(a.link) FROM flightradar24.airports a
+                     WHERE a.iata = m.iata AND btrim(a.link) ~ '^https?://en[.]wikipedia[.]org/(wiki/|w/index[.]php[?])'
+                     ORDER BY a.link LIMIT 1),
+                    (SELECT btrim(l.link) FROM wikipedia.links l
+                     WHERE l.iata = m.iata AND btrim(l.link) ~ '^https?://en[.]wikipedia[.]org/(wiki/|w/index[.]php[?])'
+                     ORDER BY l.date DESC NULLS LAST, l.link LIMIT 1)
+                ) AS article_link
+            FROM (SELECT DISTINCT iata FROM missing) m
+        )
+        SELECT m.iata, m.year, a.article_link
+        FROM missing m JOIN articles a ON a.iata = m.iata
+        ORDER BY m.iata, m.year
+    """)
+    for key in ('airports', 'excluded'):
+        if key in params:
+            query = query.bindparams(bindparam(key, expanding=True))
+    return read_sql(query, params=params)
+
+
+def restore_unregistered_years(
+    airports=None, black_list=None, match_only=False, manual_accept=False,
+    include_staged=True,
+):
+    """Ищет пропущенные годы без записи в links, затем восстанавливает их в Excel.
+
+    match_only возвращает план из БД без открытия Wikipedia.
+    Ссылки на сохранённые версии доступны в report['restored'].
+    """
+    global driver
+    missing = _query_unregistered_years(airports, black_list)
+
+    if include_staged and not missing.empty:
+        keep = pd.Series(True, index=missing.index)
+        for iata, rows in missing.groupby('iata'):
+            staged_dates = pd.to_datetime(_read_saved(iata)['date'], errors='raise')
+            keep.loc[rows.index] = ~rows['year'].isin(staged_dates.dt.year.dropna())
+        missing = missing.loc[keep].reset_index(drop=True)
+
+    if match_only:
+        return missing
+
+    report = {key: [] for key in (*REPORT_KEYS, 'no_routes', 'unresolved')}
+    owns_driver = False
+    try:
+        for iata, rows in missing.groupby('iata', sort=False):
+            selected = []
+            for row in rows.itertuples(index=False):
+                try:
+                    if pd.isna(row.article_link):
+                        print('Не найдена ссылка на статью аэропорта')
+                    if driver is None:
+                        driver = get_driver()
+                        owns_driver = True
+                    selected.extend(WikiAirport(iata, driver).find_year_revisions(row.article_link, row.year))
+                except Exception as exc:
+                    reason = f'{type(exc).__name__}: {exc}'
+                    report['errors'].append({'iata': iata, 'year': row.year,
+                                             'link': row.article_link, 'reason': reason})
+                    print(f'ОШИБКА ПОИСКА: {iata} | {row.year} | {reason}')
+
+            parsed = parse_selected_links({iata: selected}, manual_accept=manual_accept, unregistered=True, register_links=True)
+            for key, entries in parsed.items():
+                report[key].extend(entries)
+
+            restored_years = {entry['date'].year for entry in parsed['restored']}
+            candidate_years = {entry['year'] for entry in selected}
+            for year in rows['year']:
+                if year not in restored_years:
+                    reason = ('Не удалось сохранить маршруты' if year in candidate_years
+                              else 'Нет найденных версий')
+                    report['unresolved'].append({'iata': iata, 'year': year, 'reason': reason})
+                    print(f'НЕ ВОССТАНОВЛЕНО: {iata} | {year} | {reason}')
+    finally:
+        if owns_driver:
+            try:
+                driver.quit()
+            finally:
+                driver = None
+
+    return report
