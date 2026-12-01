@@ -1,0 +1,41 @@
+logging {
+  level = "info"
+}
+
+discovery.docker "api" {
+  host = "unix:///var/run/docker.sock"
+  refresh_interval = "5s"
+
+  filter {
+    name = "label"
+    values = ["logging.stack=hinterland-api"]
+  }
+}
+
+discovery.relabel "api" {
+  targets = discovery.docker.api.targets
+
+  rule {
+    target_label = "service_name"
+    replacement = "hinterland-api"
+  }
+
+  rule {
+    source_labels = ["__meta_docker_container_name"]
+    regex = "/(.*)"
+    target_label = "container"
+  }
+}
+
+loki.source.docker "api" {
+  host = "unix:///var/run/docker.sock"
+  targets = discovery.relabel.api.output
+  forward_to = [loki.write.local.receiver]
+}
+
+loki.write "local" {
+  endpoint {
+    url = "http://loki:3100/loki/api/v1/push"
+    batch_wait = "1s"
+  }
+}
