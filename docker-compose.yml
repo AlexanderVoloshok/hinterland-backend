@@ -1,6 +1,6 @@
 services:
   api:
-    image: ghcr.io/alexandervoloshok/hinterland-backend-api:latest
+    image: ghcr.io/alexandervoloshok/hinterland-backend:latest
     build: .
     labels:
       logging.stack: hinterland-api
